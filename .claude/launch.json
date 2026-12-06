@@ -1,6 +1,6 @@
 {
   "version": "0.0.1",
   "configurations": [
-    { "name": "ufc", "runtimeExecutable": "python3", "runtimeArgs": ["-m", "http.server", "8771"], "port": 8771 }
+    { "name": "ufc", "runtimeExecutable": "python3", "runtimeArgs": ["-m", "http.server", "8771", "--bind", "127.0.0.1"], "port": 8771 }
   ]
 }

@@ -470,57 +470,98 @@ function cageMin(f){
   return (p-1)*5+inRound;
 }
 const rdCount=f=>((f.format&&f.format.regulation&&f.format.regulation.periods)||3);
-/* Five-rounders run longer: across 115 finished fights pulled from the ESPN
-   feed, 3-round bouts averaged 9.9 min of cage time and 5-rounders 15.5 --
-   about 1.56x. Pacing every fight the same makes a main card with two or
-   three 5-rounders finish far earlier than estimated. */
-const FIVE_RD_FACTOR=1.56;
-const TURNAROUND=10; // walkouts, replays, interviews between fights
+/* ---- start-time estimates ----
+   Calibrated against ESPN play-by-play wall clocks for 11 cards (UFC 331 to
+   Adesanya vs Kopylov, Sep-Dec 2026), measuring to the opening bell of round 1:
+   - a block's first fight starts well after its listed time: main card ~20 min,
+     prelims ~14, early prelims ~10 (broadcast intro, walkouts).
+   - from one fight's end to the next opening bell: main card ~19 min, prelims
+     and early prelims ~13 (interviews, ads, walkouts, intros).
+   - a fight's wall time is its cage time plus a minute per break between rounds:
+     3-rounders average 11.5 min, 5-rounders 20.9.
+   The old model (10 min changeovers, cage time only, blocks starting on the
+   listed minute) ran early on every card, the main event by ~70 min on average. */
+const ETA_P={
+  "seg-main":   {delay:20, gap:19},
+  "seg-prelim": {delay:14, gap:13},
+  "seg-early":  {delay:10, gap:13}
+};
+const WALL3=11.5, WALL5=20.9, WALL_PRIOR_N=4;
+function wallMin(f){ const c=cageMin(f); return c==null?null:c+Math.max(((f.status&&f.status.period)||1)-1,0); }
 
-function assignEtas(done, now, pre){
-  // Learn the pace from finished fights, normalising each to a 3-round
-  // equivalent so a 5-rounder early on does not inflate the whole card.
-  const norm=done.map(f=>{
-    const c=cageMin(f);
-    return c==null?null:(rdCount(f)===5?c/FIVE_RD_FACTOR:c);
-  }).filter(x=>x!=null);
-  const base3=norm.length?norm.reduce((a,b)=>a+b,0)/norm.length:9.9;
-  // minutes to allow for one fight, by its own round count
-  const slot=f=>(base3*(rdCount(f)===5?FIVE_RD_FACTOR:1)+TURNAROUND)*60000;
+/* when the latest finished fight ended, from its play-by-play ("Fight Over") */
+const overAt={}; // competition id -> ms | "pending" | -failure time
+function loadLastOver(ev, done){
+  const f=done[0]; // done is newest first
+  if(!ev||!ev.id||!f||!f.id) return;
+  const v=overAt[f.id];
+  if(v==="pending"||(typeof v==="number"&&(v>0||Date.now()+v<POLL_MS))) return;
+  overAt[f.id]="pending";
+  fetch(CORE_URL+ev.id+"/competitions/"+f.id+"/plays?limit=300",{cache:"no-cache"})
+    .then(r=>r.ok?r.json():Promise.reject(new Error("HTTP "+r.status)))
+    .then(d=>{
+      const items=(d&&d.items)||[];
+      const over=items.filter(i=>i.type&&i.type.text==="Fight Over").pop()||items[items.length-1];
+      const ms=over&&Date.parse(over.wallclock);
+      overAt[f.id]=ms>0?ms:-Date.now();
+      if(ms>0&&view==="event"&&lastData) render(lastData,lastLive,browsing);
+    })
+    .catch(()=>{ overAt[f.id]=-Date.now(); });
+}
 
-  if(!done.length&&!now.length){
-    // Nothing has happened yet, so pace forward from each block's scheduled start.
-    // orderedFights() hands us running order already (opener first, main event last).
-    const byDate={};
-    pre.forEach(f=>{(byDate[f.date]=byDate[f.date]||[]).push(f);});
-    Object.keys(byDate).forEach(d=>{
-      const start=Date.parse(d);
-      if(isNaN(start)){ byDate[d].forEach(f=>{delete f._eta;}); return; }
-      let t=start;
-      byDate[d].forEach(f=>{ f._eta=t; t+=slot(f); }); // each fight opens when the last ends
-    });
-    return;
-  }
+function assignEtas(done, now, pre, segOf){
+  // Learn the pace from finished fights (as 3-round equivalents), shrunk toward
+  // the long-run average so two quick finishes don't drag the whole card early.
+  const norm=done.map(wallMin).map((w,i)=>w==null?null:(rdCount(done[i])===5?w*WALL3/WALL5:w)).filter(x=>x!=null);
+  const w3=(norm.reduce((a,b)=>a+b,0)+WALL_PRIOR_N*WALL3)/(norm.length+WALL_PRIOR_N);
+  const dur=f=>w3*(rdCount(f)===5?WALL5/WALL3:1)*60000;
+  const P=f=>ETA_P[(segOf[f.date]||{}).cls]||ETA_P["seg-main"];
+  const nowMs=Date.now();
 
-  let t=Date.now();
+  // t = when the fight before the next one ends (null before the card starts)
+  let t=null;
   if(now.length){
-    // remaining cage time for the live fight (at least a couple of minutes) + turnaround
     const live=now[0];
-    const expect=base3*(rdCount(live)===5?FIVE_RD_FACTOR:1);
-    t+=(Math.max(expect-(cageMin(live)||0),2)+TURNAROUND)*60000;
+    t=nowMs+Math.max(dur(live)-(wallMin(live)||0)*60000, 2*60000);
+  } else if(done.length){
+    const o=overAt[done[0].id];
+    t=(typeof o==="number"&&o>0)?o:nowMs; // unknown end time: assume it just finished
   }
-  // Pace forward from the live fight. A later block cannot open before its
-  // scheduled time, so push the whole remaining run back rather than clamping,
-  // which would pile several fights onto one timestamp.
   const seen={};
   pre.forEach(f=>{
-    const start=Date.parse(f.date);
-    if(!isNaN(start)&&!seen[f.date]){ seen[f.date]=1; if(start>t) t=start; }
-    f._eta=t;
-    t+=slot(f);
+    const p=P(f), sched=Date.parse(f.date);
+    let s=t==null?sched+p.delay*60000:t+p.gap*60000;
+    // a block never opens before its listed time plus the usual lag
+    if(!seen[f.date]){ seen[f.date]=1; if(!isNaN(sched)) s=Math.max(s,sched+p.delay*60000); }
+    if(isNaN(s)){ delete f._eta; return; }
+    s=Math.max(s,nowMs);
+    f._eta=s; t=s+dur(f);
   });
 }
 function etaTime(ms){return new Date(ms).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"});}
+/* Segment per start time. Groups run earliest -> latest; the LAST is always the
+   main card. Earlier groups are named from the end so a 3-block card reads
+   early prelims / prelims / main card, and a 2-block card reads prelims / main card.
+   Fight Nights sometimes ship only early prelims + prelims (no 5-rounder in the
+   last block); in that case shift the names down one so nothing is called a main card. */
+function segments(fights,dates){
+  const segOf={};
+  {
+    const has5=d=>fights.some(f=>f.date===d&&((f.format&&f.format.regulation&&f.format.regulation.periods)||3)===5);
+    // the closing block is a real main card if it has a 5-round fight, or if it is
+    // the only block, or if no block has one (data missing rounds -> assume normal card)
+    const last=dates[dates.length-1];
+    const mainIsLast=dates.length<2||has5(last)||!dates.some(has5);
+    const ladder=["Main card","Prelims","Early prelims"];
+    const clsLadder=["seg-main","seg-prelim","seg-early"];
+    const offset=mainIsLast?0:1; // no main card present -> everything is a prelim block
+    dates.slice().reverse().forEach((d,i)=>{
+      const k=Math.min(i+offset,ladder.length-1);
+      segOf[d]={label:ladder[k],cls:clsLadder[k]};
+    });
+  }
+  return segOf;
+}
 let lastData=null, lastLive=false;
 function render(data, isLive, browsing){
   lastData=data; lastLive=isLive;
@@ -544,8 +585,10 @@ function render(data, isLive, browsing){
   const pre=fights.filter(f=>state(f)==="pre");
   const done=fights.filter(f=>state(f)==="post").reverse();
   // per-fight estimates still drive the "est ~" time on each row
-  assignEtas(done,now,pre);
+  const segOf=segments(fights,dates);
+  assignEtas(done,now,pre,segOf);
   loadResults(ev,done);
+  loadLastOver(ev,done);
   setNav("Upcoming", "renderUpcoming");
   let html="";
   if(!isLive && !done.length && !now.length){
@@ -553,27 +596,7 @@ function render(data, isLive, browsing){
   }
   const total=pre.length+now.length+done.length;
   if(total){
-    // Segment per start time. Groups run earliest -> latest; the LAST is always the
-    // main card. Earlier groups are named from the end so a 3-block card reads
-    // early prelims / prelims / main card, and a 2-block card reads prelims / main card.
-    // Fight Nights sometimes ship only early prelims + prelims (no 5-rounder in the
-    // last block); in that case shift the names down one so nothing is called a main card.
-    const segOf={};
     const multi=dates.length>1;
-    {
-      const has5=d=>fights.some(f=>f.date===d&&((f.format&&f.format.regulation&&f.format.regulation.periods)||3)===5);
-      // the closing block is a real main card if it has a 5-round fight, or if it is
-      // the only block, or if no block has one (data missing rounds -> assume normal card)
-      const last=dates[dates.length-1];
-      const mainIsLast=dates.length<2||has5(last)||!dates.some(has5);
-      const ladder=["Main card","Prelims","Early prelims"];
-      const clsLadder=["seg-main","seg-prelim","seg-early"];
-      const offset=mainIsLast?0:1; // no main card present -> everything is a prelim block
-      dates.slice().reverse().forEach((d,i)=>{
-        const k=Math.min(i+offset,ladder.length-1);
-        segOf[d]={label:ladder[k],cls:clsLadder[k]};
-      });
-    }
     html+='<div class="section-label">Card · '+done.length+' of '+total+' done</div>';
     const seq=[];
     const list=pre.slice().reverse();
